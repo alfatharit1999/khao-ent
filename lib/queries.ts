@@ -1,3 +1,4 @@
+import { todayISO } from "./format";
 import { getSupabase } from "./supabase";
 import type { Balance, Order, Person, FundEntry, Setting } from "./types";
 
@@ -353,46 +354,140 @@ export async function cancelDraftClaim(id: string): Promise<void> {
     .from("order_claims")
     .delete()
     .eq("id", id)
-    .eq("status", "draft");
+    .eq("status", "draft")
+    .is("total_paid", null);
   if (error) throw error;
 }
 
-/**
- * Submit the claim: roll the credit to the orderer immediately. Marks the
- * orderer's own meal as fronted (paid in cash, not a debt) and inserts a
- * front_credit for what they paid for the other residents.
- */
+// A draft with total_paid set is an interrupted submission. Its prices and
+// payout are frozen. Replaying it uses the same primary key in credits.
 export async function submitClaim(input: {
-  id: string;
-  orderer_id: string;
-  date: string;
-  total_paid: number | null;
-  rolled_amount: number;
+  claim: import("./types").OrderClaim;
+  before: OrderWithPerson[];
+  orders: OrderWithPerson[];
+  paid: number;
 }): Promise<void> {
+  const { claim, before, orders, paid } = input;
+  const { id, date, orderer_id } = claim;
   const s = db();
-  const { error: oErr } = await s
-    .from("orders")
-    .update({ fronted: true })
-    .eq("person_id", input.orderer_id)
-    .eq("order_date", input.date);
-  if (oErr) throw oErr;
-  const { error: cErr } = await s.from("credits").insert({
-    person_id: input.orderer_id,
-    date: input.date,
+  const changed = new Error("รายการเปลี่ยนแล้ว กรุณาโหลดหน้าใหม่และตรวจบิลอีกครั้ง");
+  const retry = new Error(
+    "บันทึกไม่ครบ กรุณาโหลดหน้าใหม่และตรวจสถานะเคลมก่อนลองอีกครั้ง",
+  );
+  const satang = (value: number) => Math.round(value * 100);
+  if (
+    date > todayISO() ||
+    !orders.length ||
+    orders.some(
+      (o) =>
+        o.order_date !== date ||
+        o.price == null ||
+        !Number.isFinite(o.price) ||
+        o.price < 0,
+    )
+  )
+    throw changed;
+  const total = orders.reduce((sum, o) => sum + satang(o.price!), 0);
+  const own = orders.find((o) => o.person_id === orderer_id)?.price ?? 0;
+  const rolled = (total - satang(own)) / 100;
+  if (total <= 0 || total !== satang(paid)) throw changed;
+
+  const verify = async (expected: OrderWithPerson[]) => {
+    const [latest, current] = await Promise.all([
+      getOrdersForDate(date),
+      getClaimForDate(date),
+    ]);
+    if (
+      current?.id !== id ||
+      current.status !== "draft" ||
+      current.orderer_id !== orderer_id ||
+      current.total_paid !== claim.total_paid ||
+      latest.length !== expected.length ||
+      latest.some(
+        (o) =>
+          !expected.some(
+            (old) =>
+              old.id === o.id &&
+              old.person_id === o.person_id &&
+              o.price === old.price &&
+              o.menu_item === old.menu_item &&
+              o.location === old.location,
+          ),
+      )
+    )
+      throw changed;
+  };
+  await verify(before);
+  if (claim.total_paid == null) {
+    // Compare each original price before replacing it. A stale tab must not
+    // overwrite a correction made by another resident.
+    for (const o of orders) {
+      const old = before.find((x) => x.id === o.id);
+      if (!old) throw changed;
+      if (old.price === o.price) continue;
+      const query = s
+        .from("orders")
+        .update({ price: o.price })
+        .eq("id", o.id)
+        .eq("order_date", date);
+      const { data, error } = await (
+        old.price == null
+          ? query.is("price", null)
+          : query.eq("price", old.price)
+      ).select("id");
+      if (error || data?.length !== 1) throw retry;
+    }
+    await verify(orders);
+    const { data, error } = await s
+      .from("order_claims")
+      .update({ total_paid: paid, rolled_amount: rolled })
+      .eq("id", id)
+      .eq("orderer_id", orderer_id)
+      .eq("status", "draft")
+      .is("total_paid", null)
+      .select("id");
+    if (error || data?.length !== 1) throw retry;
+  } else if (claim.total_paid !== paid || claim.rolled_amount !== rolled) {
+    throw changed;
+  }
+
+  const { error: creditError } = await s.from("credits").insert({
+    id,
+    person_id: orderer_id,
+    date,
     type: "front_credit",
-    amount: input.rolled_amount,
-    note: `เคลมค่าข้าว ${input.date} (ออกแทนคนอื่น)`,
+    amount: rolled,
+    note: `เคลมค่าข้าว ${date} (ออกแทนคนอื่น)`,
   });
-  if (cErr) throw cErr;
-  const { error: uErr } = await s
+  if (creditError) {
+    if (creditError.code !== "23505") throw retry;
+    const { data } = await s
+      .from("credits")
+      .select("id")
+      .eq("id", id)
+      .eq("person_id", orderer_id)
+      .eq("date", date)
+      .eq("type", "front_credit")
+      .eq("amount", rolled);
+    if (data?.length !== 1) throw retry;
+  }
+  const ownOrder = orders.find((o) => o.person_id === orderer_id);
+  if (ownOrder) {
+    const { data, error } = await s
+      .from("orders")
+      .update({ fronted: true })
+      .eq("id", ownOrder.id)
+      .select("id");
+    if (error || data?.length !== 1) throw retry;
+  }
+  const { data, error } = await s
     .from("order_claims")
-    .update({
-      status: "pending",
-      total_paid: input.total_paid,
-      rolled_amount: input.rolled_amount,
-    })
-    .eq("id", input.id);
-  if (uErr) throw uErr;
+    .update({ status: "pending" })
+    .eq("id", id)
+    .eq("status", "draft")
+    .eq("total_paid", paid)
+    .select("id");
+  if (error || data?.length !== 1) throw retry;
 }
 
 export async function getClaims(): Promise<

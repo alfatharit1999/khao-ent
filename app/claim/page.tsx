@@ -4,7 +4,6 @@ import { useCallback, useEffect, useState } from "react";
 import { isSupabaseConfigured } from "@/lib/supabase";
 import {
   getClaimForDate,
-  getDayState,
   getOrdersForDate,
   getPeople,
   startClaim,
@@ -12,16 +11,31 @@ import {
   submitClaim,
   OrderWithPerson,
 } from "@/lib/queries";
-import type { DayState, OrderClaim, Person } from "@/lib/types";
+import type { OrderClaim, Person } from "@/lib/types";
 import { baht, thaiDate, todayISO } from "@/lib/format";
 import { PageHeader, SetupHint } from "../components/ui";
+import { ReceiptImport } from "./ReceiptImport";
 import { PriceRow } from "../components/PriceRow";
 
 export default function ClaimPage() {
   const [date, setDate] = useState(todayISO());
-  const [orders, setOrders] = useState<OrderWithPerson[]>([]);
+  return <ClaimDay key={date} date={date} setDate={setDate} />;
+}
+
+function ClaimDay({
+  date,
+  setDate,
+}: {
+  date: string;
+  setDate: (date: string) => void;
+}) {
+  const [reviewing, setReviewing] = useState(false);
+  const [draft, setDraft] = useState<Map<string, number | null> | null>(null);
+  const [savedOrders, setOrders] = useState<OrderWithPerson[]>([]);
   const [people, setPeople] = useState<Person[]>([]);
-  const [day, setDay] = useState<DayState>({ date, sealed: false, prof_status: null });
+  const orders = savedOrders.map((o) =>
+    draft?.has(o.id) ? { ...o, price: draft.get(o.id) ?? null } : o,
+  );
   const [claim, setClaim] = useState<OrderClaim | null>(null);
   const [loading, setLoading] = useState(true);
 
@@ -32,14 +46,15 @@ export default function ClaimPage() {
   const [err, setErr] = useState<string | null>(null);
 
   const load = useCallback(async () => {
-    const [o, d, c] = await Promise.all([
+    const [o, c] = await Promise.all([
       getOrdersForDate(date),
-      getDayState(date),
       getClaimForDate(date),
     ]);
     setOrders(o);
-    setDay(d);
+    setDraft(null);
+    setReviewing(false);
     setClaim(c);
+    setTotalPaid(c?.total_paid != null ? String(c.total_paid) : "");
   }, [date]);
 
   useEffect(() => {
@@ -66,7 +81,9 @@ export default function ClaimPage() {
     );
   }
 
-  const residentOrders = orders.filter((o) => o.people?.category !== "professor");
+  const residentOrders = orders.filter(
+    (o) => o.people?.category !== "professor",
+  );
   // Everyone's meals (incl. the professor — he pays from his own balance like
   // anyone, and the claimer fronted his cash so it's reimbursed too).
   const grandAll = orders.reduce((s, o) => s + Number(o.price ?? 0), 0);
@@ -76,10 +93,17 @@ export default function ClaimPage() {
   const ownPrice =
     claim?.orderer_id != null
       ? Number(
-          residentOrders.find((o) => o.person_id === claim.orderer_id)?.price ?? 0,
+          residentOrders.find((o) => o.person_id === claim.orderer_id)?.price ??
+            0,
         )
       : 0;
-  const rolled = Math.max(0, grandAll - ownPrice);
+  const rolled = Math.max(0, Math.round((grandAll - ownPrice) * 100) / 100);
+  const resuming = claim?.status === "draft" && claim.total_paid != null;
+  const matched =
+    /^\d{1,8}(\.\d{1,2})?$/.test(totalPaid) &&
+    Number(totalPaid) > 0 &&
+    Math.round(Number(totalPaid) * 100) === Math.round(grandAll * 100);
+  const future = date > todayISO();
 
   // Everyone (residents + professor if ordering) must be priced before claiming.
   const pendingPrice = orders.filter((o) => o.price == null);
@@ -109,30 +133,58 @@ export default function ClaimPage() {
       await cancelDraftClaim(claim.id);
       setOrdererId("");
       await load();
+    } catch {
+      setErr("เปลี่ยนคนสั่งไม่สำเร็จ กรุณาโหลดใหม่");
     } finally {
       setBusy(false);
     }
   };
 
   const submit = async () => {
-    if (!claim) return;
-    if (!allPriced) return setErr("ใส่ราคาให้ครบทุกคนก่อน");
-    const paid = totalPaid.trim() === "" ? null : Number(totalPaid);
-    if (paid == null || !Number.isFinite(paid) || paid <= 0)
-      return setErr("ใส่ยอดที่จ่ายจริงให้ร้าน");
+    if (
+      busy ||
+      reviewing ||
+      future ||
+      !matched ||
+      !allPriced ||
+      claim?.status !== "draft"
+    )
+      return;
+    if (
+      !window.confirm(
+        `${thaiDate(date)} · ${ordererName}\nจ่ายร้าน ${baht(Number(totalPaid))} · หักของตัวเอง ${baht(ownPrice)}\nเครดิตคืน ${baht(rolled)}\nตรวจชื่อและยอดแล้ว ยืนยันเคลม?`,
+      )
+    )
+      return;
     setBusy(true);
     setErr(null);
     try {
       await submitClaim({
-        id: claim.id,
-        orderer_id: claim.orderer_id,
-        date,
-        total_paid: paid,
-        rolled_amount: rolled,
+        claim,
+        before: savedOrders,
+        orders,
+        paid: Number(totalPaid),
       });
       await load();
     } catch (e) {
-      setErr(e instanceof Error ? e.message : "เคลมไม่สำเร็จ");
+      setErr(
+        e instanceof Error
+          ? e.message
+          : "เคลมไม่สำเร็จ กรุณาโหลดหน้าใหม่และตรวจสอบสถานะ",
+      );
+      try {
+        const current = await getClaimForDate(date);
+        if (current?.total_paid != null) {
+          await load();
+          setErr(
+            current.status === "draft"
+              ? "ยังบันทึกไม่ครบ กดยืนยันอีกครั้งเพื่อทำต่อโดยไม่เพิ่มเครดิตซ้ำ"
+              : null,
+          );
+        }
+      } catch {
+        /* Keep the retry message while offline. */
+      }
     } finally {
       setBusy(false);
     }
@@ -147,7 +199,10 @@ export default function ClaimPage() {
           <input
             type="date"
             value={date}
-            onChange={(e) => setDate(e.target.value)}
+            disabled={busy}
+            onChange={(e) => {
+              if (e.target.value) setDate(e.target.value);
+            }}
             className="rounded-lg border border-border bg-surface px-2 py-1 text-xs"
           />
         }
@@ -181,10 +236,10 @@ export default function ClaimPage() {
               {err ? <p className="text-xs text-debt">{err}</p> : null}
               <button
                 onClick={start}
-                disabled={busy || !ordererId}
+                disabled={busy || !ordererId || future || !orders.length}
                 className="w-full rounded-xl bg-brand px-3 py-2.5 text-sm font-semibold text-white disabled:opacity-50"
               >
-                ฉันเป็นคนสั่ง · เริ่มเคลม
+                {future ? "ยังเคลมล่วงหน้าไม่ได้" : "ฉันเป็นคนสั่ง · เริ่มเคลม"}
               </button>
             </div>
           ) : (
@@ -193,7 +248,11 @@ export default function ClaimPage() {
                 <p className="text-[11px] text-muted">คนสั่งวันนี้</p>
                 <p className="text-sm font-semibold">{ordererName || "?"}</p>
               </div>
-              {claim.status === "draft" ? (
+              {resuming ? (
+                <span className="text-xs text-debt">
+                  บันทึกค้างอยู่ · ยืนยันต่อด้วยยอดเดิม
+                </span>
+              ) : claim.status === "draft" ? (
                 <button
                   onClick={cancel}
                   disabled={busy}
@@ -221,6 +280,36 @@ export default function ClaimPage() {
             </div>
           )}
 
+          {claim?.status === "draft" &&
+          orders.length > 0 &&
+          !busy &&
+          !resuming &&
+          !future ? (
+            <ReceiptImport
+              orders={orders}
+              date={date}
+              onReview={setReviewing}
+              onApply={(prices, total) => {
+                setDraft(new Map([...(draft ?? []), ...prices]));
+                setTotalPaid(total);
+                setErr(null);
+              }}
+            />
+          ) : null}
+          {draft && !busy && !reviewing ? (
+            <div className="flex justify-between gap-2 text-xs text-brand">
+              <span>ราคาชั่วคราว · บันทึกเมื่อยืนยันเคลม</span>
+              <button
+                onClick={() => {
+                  setDraft(null);
+                  setTotalPaid("");
+                }}
+              >
+                คืนราคาเดิม
+              </button>
+            </div>
+          ) : null}
+
           {/* Prices — fill in each person's price (editable until submitted) */}
           {orders.length > 0 ? (
             <div className="overflow-hidden rounded-2xl border border-border bg-surface">
@@ -230,10 +319,15 @@ export default function ClaimPage() {
               <ul className="divide-y divide-border">
                 {orders.map((o) => (
                   <PriceRow
-                    key={o.id}
+                    key={o.id + ":" + o.price + ":" + Boolean(draft)}
                     order={o}
                     date={date}
-                    locked={locked}
+                    locked={locked || busy || reviewing || resuming || future}
+                    stage={
+                      draft
+                        ? (price) => setDraft(new Map(draft).set(o.id, price))
+                        : undefined
+                    }
                     onSaved={load}
                   />
                 ))}
@@ -256,16 +350,29 @@ export default function ClaimPage() {
             <div className="space-y-3 rounded-2xl border border-border bg-surface p-4">
               <h3 className="text-sm font-semibold">ยอดที่จ่ายร้านจริง</h3>
               <input
+                disabled={resuming || busy || future}
                 value={totalPaid}
-                onChange={(e) => setTotalPaid(e.target.value.replace(/[^0-9.]/g, ""))}
+                onChange={(e) => setTotalPaid(e.target.value.trim())}
                 inputMode="decimal"
                 placeholder="เช่น 1240"
                 className="w-full rounded-xl border border-border bg-background px-3 py-2.5 text-sm"
               />
+              <p className="text-xs text-muted">
+                รวมค่าอาหาร {baht(grandAll)} · หักของตัวเอง {baht(ownPrice)}
+              </p>
+              {future ? (
+                <p className="text-xs text-debt">ยังเคลมล่วงหน้าไม่ได้</p>
+              ) : totalPaid && !matched ? (
+                <p className="text-xs text-debt">
+                  ยอดจ่ายไม่ตรงกับราคารวม กรุณาตรวจบิลและแก้ราคาก่อนเคลม
+                </p>
+              ) : null}
               <div className="rounded-xl bg-background p-3 text-sm">
                 <div className="flex justify-between">
                   <span className="text-muted">ค่าข้าวคนอื่น (ไม่รวมข้าวตัวเอง)</span>
-                  <span className="font-semibold text-credit">{baht(rolled)}</span>
+                  <span className="font-semibold text-credit">
+                    {baht(rolled)}
+                  </span>
                 </div>
                 <p className="mt-1 text-[11px] text-muted">
                   ยอดนี้จะโรลเข้าเครดิตของ <b>{ordererName || "คนสั่ง"}</b> ทันที
@@ -275,7 +382,7 @@ export default function ClaimPage() {
               {err ? <p className="text-xs text-debt">{err}</p> : null}
               <button
                 onClick={submit}
-                disabled={busy || !allPriced}
+                disabled={busy || reviewing || !allPriced || future || !matched}
                 className="w-full rounded-xl bg-brand px-3 py-3 text-sm font-semibold text-white disabled:opacity-50"
               >
                 ✅ ยืนยันเคลม · โรล {baht(rolled)} เข้าเครดิต
@@ -296,12 +403,18 @@ export default function ClaimPage() {
               </div>
               <div className="flex justify-between text-sm">
                 <span className="text-muted">จ่ายร้านจริง</span>
-                <span>{claim.total_paid != null ? baht(Number(claim.total_paid)) : "—"}</span>
+                <span>
+                  {claim.total_paid != null
+                    ? baht(Number(claim.total_paid))
+                    : "—"}
+                </span>
               </div>
               <div className="flex justify-between text-sm">
                 <span className="text-muted">โรลเข้าเครดิต</span>
                 <span className="font-semibold text-credit">
-                  {claim.rolled_amount != null ? baht(Number(claim.rolled_amount)) : "—"}
+                  {claim.rolled_amount != null
+                    ? baht(Number(claim.rolled_amount))
+                    : "—"}
                 </span>
               </div>
               <p className="mt-2 text-[11px] text-muted">

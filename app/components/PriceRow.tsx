@@ -14,11 +14,13 @@ export function PriceRow({
   date,
   locked,
   onSaved,
+  stage,
 }: {
   order: OrderWithPerson;
   date: string;
   locked: boolean;
   onSaved: () => void;
+  stage?: (price:number|null)=>void;
 }) {
   const [editing, setEditing] = useState(false);
   const [val, setVal] = useState(order.price != null ? String(order.price) : "");
@@ -30,9 +32,10 @@ export function PriceRow({
     if (price != null && (!Number.isFinite(price) || price < 0)) return;
     setBusy(true);
     try {
-      await updateOrderPrice(order.person_id, date, price);
+      if (stage) stage(price);
+      else await updateOrderPrice(order.person_id, date, price);
       setEditing(false);
-      onSaved();
+      if (!stage) onSaved();
     } finally {
       setBusy(false);
     }
