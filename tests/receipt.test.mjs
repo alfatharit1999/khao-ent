@@ -80,3 +80,68 @@ test("misread amounts, mismatched saved prices and both locations require review
   assert.equal(parseReceipt("R2 นิว 50.123", orders).rows.length, 0);
   assert.throws(() => parseReceipt("นิว 50\n".repeat(200), orders));
 });
+
+test("repair printed decimal only when corroborated, never silently", () => {
+  const { rows } = parseReceipt(
+    "R2 นิว 1 50 5000\nR1 ขวัญ 1 75 76\nR3 ขวัญ 2 60 120.00\nR1 อิง 5000",
+    orders,
+  );
+  assert.deepEqual(
+    rows.map((r) => r.amount),
+    ["50", "", "120", "5000"],
+  );
+  assert.match(rows[0].warning, /ทศนิยม/);
+  assert.match(rows[1].warning, /ไม่ตรง/);
+  assert.equal(receiptPrices([rows[0]], orders), null);
+  assert.equal(receiptPrices([{ ...rows[1], confirmed: true }], orders), null);
+  assert.equal(
+    receiptPrices([{ ...rows[0], confirmed: true }], orders).get("4"),
+    50,
+  );
+});
+
+test("noisy cohort hints remain reviewable, same nickname and dish must not break ties", () => {
+  const same = orders.map((o) => ({ ...o, menu_item: "ข้าวผัดหมู" }));
+  const { rows } = parseReceipt(
+    "RI ขวัญ 50\n83 ขวัญ 60\nขวัญ: ข้าวผัดหมู 60\nพ2 นิว 60",
+    same,
+  );
+  assert.deepEqual(
+    rows.map((r) => r.id),
+    ["3", "5", "", "4"],
+  );
+  assert.ok(rows.every((r) => r.uncertain));
+  assert.equal(parseReceipt("R1 อิง: ข้าวไข่เจียวหมูสับ 50", orders).rows[0].id, "");
+});
+
+test("similar OCR variants are scoped to their cohort and never auto-confirmed", () => {
+  const same = ["R1 อิ๊น", "R2 ซีน", "R2 โบ", "R3 ป๋วย", "R1 ด้า"].map(
+    (name, i) => ({
+      id: String(i),
+      people: { name, category: name.slice(0, 2) },
+      menu_item: "ข้าวผัดหมู",
+    }),
+  );
+  const { rows } = parseReceipt(
+    "RI Bu 50\n82 Bu 60\nR2 Tu 55\nR3 ป่วย 65\nR1 ต้า 55",
+    same,
+  );
+  assert.deepEqual(
+    rows.map((r) => r.id),
+    same.map((o) => o.id),
+  );
+  assert.ok(rows.every((r) => r.uncertain));
+});
+test("photo review checks repeated nicknames even with a plausible year", () => {
+  const { rows } = parseReceipt(
+    "วันที่ 03/11/26\nR1 ขวัญ 1 50 50.00\nR3 ขวัญ 1 60 60.00",
+    orders,
+    true,
+  );
+  assert.deepEqual(
+    rows.map((r) => r.id),
+    ["3", "5"],
+  );
+  assert.ok(rows.every((r) => r.uncertain && r.warning.includes("ชั้นปี")));
+  assert.equal(receiptPrices(rows, orders), null);
+});

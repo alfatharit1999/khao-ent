@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import type { OrderWithPerson } from "@/lib/queries";
 import {
   parseReceipt,
@@ -22,6 +22,14 @@ export function ReceiptImport({
   onApply: (prices: Map<string, number>, total: string) => void;
   onReview: (active: boolean) => void;
 }) {
+  const [photo, setPhoto] = useState("");
+  const [small, setSmall] = useState(false);
+  useEffect(
+    () => () => {
+      if (photo) URL.revokeObjectURL(photo);
+    },
+    [photo],
+  );
   const [text, setText] = useState("");
   const [rows, setRows] = useState<ReceiptRow[]>([]);
   const [total, setTotal] = useState("");
@@ -31,16 +39,18 @@ export function ReceiptImport({
   const update = (index: number, change: Partial<ReceiptRow>) =>
     setRows(rows.map((r, i) => (i === index ? { ...r, ...change } : r)));
   const reset = () => {
+    setPhoto("");
+    setSmall(false);
     setRows([]);
     setText("");
     setError("");
     setPaste(false);
     onReview(false);
   };
-  function parse(value: string) {
+  function parse(value: string, fromPhoto = !!photo) {
     let result;
     try {
-      result = parseReceipt(value, orders);
+      result = parseReceipt(value, orders, fromPhoto);
     } catch (e) {
       setError(e instanceof Error ? e.message : "กรุณาตรวจข้อความ");
       setPaste(true);
@@ -59,12 +69,13 @@ export function ReceiptImport({
       return;
     }
     onReview(true);
+    setPhoto(URL.createObjectURL(file));
     setProgress(0);
     setError("");
     try {
       const value = await readReceipt(file, setProgress);
       setText(value);
-      parse(value);
+      parse(value, true);
     } catch {
       setError("อ่านรูปไม่ได้ ลองใช้รูป JPG หรือวางข้อความจากร้าน");
       setPaste(true);
@@ -76,6 +87,13 @@ export function ReceiptImport({
   const active = rows.filter((r) => !r.skip);
   const sum =
     active.reduce((s, r) => s + Math.round(Number(r.amount) * 100), 0) / 100;
+  const reviewCount = active.filter(
+    (r) =>
+      !r.id ||
+      !validPrice(r.amount) ||
+      (r.uncertain && !r.confirmed) ||
+      active.some((a) => a !== r && a.id === r.id),
+  ).length;
   const missing = orders.filter((o) => !active.some((r) => r.id === o.id));
   return (
     <section className="space-y-3 rounded-2xl border border-brand/30 bg-surface p-4 text-sm">
@@ -87,6 +105,28 @@ export function ReceiptImport({
           </button>
         ) : null}
       </div>
+      {photo && progress === null ? (
+        <>
+          <details className="rounded-xl bg-background p-2">
+            <summary className="cursor-pointer text-xs text-brand">
+              ดูรูปบิลต้นฉบับ
+            </summary>
+            <div className="mt-2 max-h-80 overflow-auto">
+              <img
+                src={photo}
+                alt="บิลต้นฉบับ"
+                className="min-w-full max-w-none"
+                onLoad={(e) => setSmall(e.currentTarget.naturalWidth < 650)}
+              />
+            </div>
+          </details>
+          {small ? (
+            <p className="text-xs text-debt">
+              รูปขนาดเล็ก · ตรวจชื่อและจุดทศนิยม หรือใช้ภาพต้นฉบับที่ชัดกว่า
+            </p>
+          ) : null}
+        </>
+      ) : null}
       {progress !== null ? (
         <p role="status">กำลังอ่านบิลบนเครื่อง… {progress}%</p>
       ) : paste ? (
@@ -143,8 +183,13 @@ export function ReceiptImport({
       ) : (
         <>
           <p className="text-xs text-muted">
-            ตรวจ {active.length} รายการ · ถ้าส่งสองที่ ให้ใส่ราคารวมทั้งสองกล่องในแถวเดียว
-            แล้วข้ามอีกแถว
+            {active.length} รายการ ·{" "}
+            {reviewCount
+              ? "ต้องตรวจอีก " + reviewCount + " รายการ"
+              : "ตรวจครบแล้ว"}
+            {orders.some((o) => o.location === "BOTH")
+              ? " · ถ้าส่งสองที่ ให้ใส่ราคารวมทั้งสองกล่องในแถวเดียว แล้วข้ามอีกแถว"
+              : ""}
           </p>
           {rows.map((r, i) => {
             const order = orders.find((o) => o.id === r.id);
@@ -172,7 +217,7 @@ export function ReceiptImport({
                           update(i, {
                             id: e.target.value,
                             uncertain: true,
-                            confirmed: true,
+                            confirmed: false,
                           })
                         }
                       >
@@ -204,6 +249,9 @@ export function ReceiptImport({
                         ? " · ราคาเดิม " + baht(Number(order.price))
                         : ""}
                     </p>
+                    {r.warning ? (
+                      <p className="text-xs text-debt">{r.warning}</p>
+                    ) : null}
                     {!validPrice(r.amount) ? (
                       <p className="text-xs text-debt">
                         ใส่ราคามากกว่า 0 และทศนิยมไม่เกิน 2 ตำแหน่ง
@@ -219,12 +267,14 @@ export function ReceiptImport({
                       <label className="flex items-center gap-2 text-xs text-brand">
                         <input
                           type="checkbox"
+                          disabled={!validPrice(r.amount)}
                           checked={r.confirmed}
                           onChange={(e) =>
                             update(i, { confirmed: e.target.checked })
                           }
                         />
-                        ยืนยันว่าตรงกับ {order?.people?.name}
+                        ยืนยัน {order?.people?.name}{" "}
+                        {validPrice(r.amount) ? baht(Number(r.amount)) : ""}
                       </label>
                     ) : null}
                   </>

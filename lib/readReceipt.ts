@@ -10,7 +10,12 @@ export async function readReceipt(
   try {
     image.src = url;
     await image.decode();
-    const scale = Math.min(2, 2400 / Math.max(image.width, image.height));
+    // Bring compressed screenshots closer to the text size of a full receipt.
+    const scale = Math.min(
+      4,
+      Math.max(2, 1750 / image.width),
+      2400 / Math.max(image.width, image.height),
+    );
     canvas.width = Math.round(image.width * scale);
     canvas.height = Math.round(image.height * scale);
     const ctx = canvas.getContext("2d")!;
